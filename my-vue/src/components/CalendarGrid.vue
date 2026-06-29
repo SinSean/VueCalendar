@@ -1,29 +1,135 @@
 <script setup>
+import { ref, nextTick, onMounted } from 'vue'
 import dayjs from 'dayjs'
-import { computed } from 'vue'
+import { useIntersectionObserver } from '@vueuse/core'
+import CalendarMonthBlock from './CalendarMonthBlock.vue'
 
 const props = defineProps({
-  currentDate: { type: Object, required: true },
   events: { type: Array, default: () => [] },
+  initialDate: { type: Object, default: () => dayjs() },
 })
 
+const emit = defineEmits(['active-month-change'])
+
+const MONTHS_BEFORE = 3
+const MONTHS_AFTER = 3
 const weekdayLabels = ['日', '一', '二', '三', '四', '五', '六']
 
-const calendarDays = computed(() => {
-  const gridStart = props.currentDate.startOf('month').startOf('week')
-  const today = dayjs()
+function monthKey(date) {
+  return date.format('YYYY-MM')
+}
 
-  return Array.from({ length: 42 }, (_, index) => {
-    const date = gridStart.add(index, 'day')
-
-    return {
-      date,
-      isCurrentMonth: date.month() === props.currentDate.month(),
-      isToday: date.isSame(today, 'day'),
-      events: props.events.filter((event) => dayjs(event.date).isSame(date, 'day')),
-    }
+function buildMonthRange(center, before, after) {
+  const start = center.startOf('month').subtract(before, 'month')
+  return Array.from({ length: before + after + 1 }, (_, index) => {
+    const date = start.add(index, 'month')
+    return { key: monthKey(date), date }
   })
+}
+
+const months = ref(buildMonthRange(props.initialDate, MONTHS_BEFORE, MONTHS_AFTER))
+const activeMonthKey = ref(months.value[MONTHS_BEFORE].key)
+
+const scrollContainer = ref(null)
+const topSentinel = ref(null)
+const bottomSentinel = ref(null)
+const blockRefs = new Map()
+
+function setBlockRef(key, component) {
+  if (component) blockRefs.set(key, component)
+  else blockRefs.delete(key)
+}
+
+function getBlockEl(key) {
+  return blockRefs.get(key)?.blockEl
+}
+
+onMounted(async () => {
+  await nextTick()
+  getBlockEl(activeMonthKey.value)?.scrollIntoView({ behavior: 'auto', block: 'start' })
 })
+
+useIntersectionObserver(
+  bottomSentinel,
+  ([entry]) => {
+    if (!entry?.isIntersecting) return
+    const last = months.value[months.value.length - 1].date
+    const next = last.add(1, 'month')
+    months.value.push({ key: monthKey(next), date: next })
+  },
+  { root: scrollContainer },
+)
+
+let isPrepending = false
+let isAdjustingScroll = false
+
+useIntersectionObserver(
+  topSentinel,
+  async ([entry]) => {
+    if (!entry?.isIntersecting || isPrepending) return
+    isPrepending = true
+    const container = scrollContainer.value
+    const prevScrollHeight = container.scrollHeight
+    const first = months.value[0].date
+    const previous = first.subtract(1, 'month')
+    months.value.unshift({ key: monthKey(previous), date: previous })
+    await nextTick()
+    isAdjustingScroll = true
+    container.scrollTop += container.scrollHeight - prevScrollHeight
+    requestAnimationFrame(() => {
+      isAdjustingScroll = false
+    })
+    isPrepending = false
+  },
+  { root: scrollContainer },
+)
+
+let scrollFrame = null
+
+function updateActiveMonth() {
+  const container = scrollContainer.value
+  if (!container) return
+  const containerTop = container.getBoundingClientRect().top
+  let current = null
+
+  for (const month of months.value) {
+    const el = getBlockEl(month.key)
+    if (!el) continue
+    if (el.getBoundingClientRect().top - containerTop <= 1) {
+      current = month.key
+    } else {
+      break
+    }
+  }
+
+  if (!current || current === activeMonthKey.value) return
+
+  activeMonthKey.value = current
+  const found = months.value.find((month) => month.key === current)
+  if (found) emit('active-month-change', found.date)
+}
+
+function onScroll() {
+  if (isAdjustingScroll || scrollFrame) return
+  scrollFrame = requestAnimationFrame(() => {
+    updateActiveMonth()
+    scrollFrame = null
+  })
+}
+
+async function jumpToDate(target) {
+  const center = target.startOf('month')
+  months.value = buildMonthRange(center, MONTHS_BEFORE, MONTHS_AFTER)
+  activeMonthKey.value = monthKey(center)
+  emit('active-month-change', center)
+
+  await nextTick()
+  await nextTick()
+
+  getBlockEl(activeMonthKey.value)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+defineExpose({ jumpToDate })
 </script>
 
 <template>
@@ -32,35 +138,18 @@ const calendarDays = computed(() => {
       <div v-for="label in weekdayLabels" :key="label" class="py-2">{{ label }}</div>
     </div>
 
-    <div class="grid flex-1 grid-cols-7 grid-rows-6 auto-rows-fr">
-      <div
-        v-for="day in calendarDays"
-        :key="day.date.format('YYYY-MM-DD')"
-        class="flex flex-col overflow-hidden border-b border-r border-slate-700 p-1"
-      >
-        <span
-          class="mb-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sm"
-          :class="[
-            day.isToday
-              ? 'bg-blue-600 text-white'
-              : day.isCurrentMonth
-                ? 'text-slate-200'
-                : 'text-slate-500',
-          ]"
-        >
-          {{ day.date.date() }}
-        </span>
+    <div ref="scrollContainer" class="flex-1 overflow-y-auto" @scroll="onScroll">
+      <div ref="topSentinel" class="h-px"></div>
 
-        <div class="flex flex-col overflow-hidden">
-          <div
-            v-for="event in day.events"
-            :key="event.id"
-            class="mb-1 truncate rounded bg-emerald-700 px-1 text-xs text-white"
-          >
-            {{ event.title }}
-          </div>
-        </div>
-      </div>
+      <CalendarMonthBlock
+        v-for="month in months"
+        :key="month.key"
+        :ref="(component) => setBlockRef(month.key, component)"
+        :month-date="month.date"
+        :events="events"
+      />
+
+      <div ref="bottomSentinel" class="h-px"></div>
     </div>
   </div>
 </template>
