@@ -1,6 +1,7 @@
 <script setup>
 import dayjs from 'dayjs'
 import { computed, ref } from 'vue'
+import { onClickOutside, useEventListener } from '@vueuse/core'
 import { useCalendarStore } from '@/stores/calendarStore'
 
 const props = defineProps({
@@ -16,12 +17,14 @@ const CELL_HEIGHT_PX = 112
 const DATE_HEADER_PX = 36
 const EVENT_BAR_HEIGHT_PX = 20
 const EVENT_BAR_GAP_PX = 2
+// 每格最多顯示的垂直槽位數；超過此數的片段以「+X 項」指示器替代
+const MAX_VISIBLE_SLOTS = 3
 
 const gridContainerRef = ref(null)
+const popoverRef = ref(null)
 
 const gridStart = computed(() => props.monthDate.startOf('month').startOf('week'))
 
-// 背景層：42 個日期格資料（不含事件）
 const calendarDays = computed(() => {
   const today = dayjs()
   return Array.from({ length: 42 }, (_, i) => {
@@ -35,7 +38,7 @@ const calendarDays = computed(() => {
   })
 })
 
-// 事件層：計算每個事件在每週列中的橫跨片段，並分配垂直槽位避免重疊
+// 計算所有事件的列分段並分配垂直槽位（含隱藏片段，用於溢出計算）
 const eventSegments = computed(() => {
   const gs = gridStart.value
   const gridEnd = gs.add(41, 'day')
@@ -50,10 +53,8 @@ const eventSegments = computed(() => {
     const clippedEnd = evEnd.isAfter(gridEnd, 'day') ? gridEnd : evEnd
     const startDayIdx = clippedStart.diff(gs, 'day')
     const endDayIdx = clippedEnd.diff(gs, 'day')
-    const startRow = Math.floor(startDayIdx / 7)
-    const endRow = Math.floor(endDayIdx / 7)
 
-    for (let row = startRow; row <= endRow; row++) {
+    for (let row = Math.floor(startDayIdx / 7); row <= Math.floor(endDayIdx / 7); row++) {
       const segStartIdx = Math.max(startDayIdx, row * 7)
       const segEndIdx = Math.min(endDayIdx, row * 7 + 6)
       rawSegments.push({
@@ -68,12 +69,11 @@ const eventSegments = computed(() => {
     }
   }
 
-  // 依列索引和起始欄位排序，確保貪婪槽位分配結果穩定
   rawSegments.sort((a, b) =>
     a.rowIndex !== b.rowIndex ? a.rowIndex - b.rowIndex : a.startColumn - b.startColumn,
   )
 
-  // rowSlotEnds[列][槽位] = 該槽位最後佔用的結束欄號；用於尋找可用槽位
+  // rowSlotEnds[列][槽位] = 該槽位最後佔用的結束欄號；用於貪婪分配
   const rowSlotEnds = Array.from({ length: 6 }, () => [])
   return rawSegments.map((seg) => {
     const slots = rowSlotEnds[seg.rowIndex]
@@ -89,6 +89,46 @@ const eventSegments = computed(() => {
   })
 })
 
+// 僅渲染不超過最大槽位數的片段
+const visibleSegments = computed(() =>
+  eventSegments.value.filter((seg) => seg.verticalSlot < MAX_VISIBLE_SLOTS),
+)
+
+// 各格子的隱藏事件數量；用 Set 確保同一事件跨多天只計一次
+const overflowCells = computed(() => {
+  const hidden = new Map() // dayIdx -> Set<eventId>
+  for (const seg of eventSegments.value) {
+    if (seg.verticalSlot < MAX_VISIBLE_SLOTS) continue
+    for (let i = 0; i < seg.spanLength; i++) {
+      const dayIdx = seg.rowIndex * 7 + (seg.startColumn - 1) + i
+      if (!hidden.has(dayIdx)) hidden.set(dayIdx, new Set())
+      hidden.get(dayIdx).add(seg.eventId)
+    }
+  }
+  return [...hidden.entries()]
+    .map(([dayIdx, ids]) => ({
+      dayIdx,
+      count: ids.size,
+      dateKey: calendarDays.value[dayIdx]?.dateKey,
+    }))
+    .filter((item) => item.dateKey)
+})
+
+// 各格子所有事件 ID（含可見與隱藏），供 Popover 列出完整清單
+const allEventsByDate = computed(() => {
+  const map = new Map()
+  for (const seg of eventSegments.value) {
+    for (let i = 0; i < seg.spanLength; i++) {
+      const dayIdx = seg.rowIndex * 7 + (seg.startColumn - 1) + i
+      const dateKey = calendarDays.value[dayIdx]?.dateKey
+      if (!dateKey) continue
+      if (!map.has(dateKey)) map.set(dateKey, new Set())
+      map.get(dateKey).add(seg.eventId)
+    }
+  }
+  return map
+})
+
 function segmentStyle(seg) {
   const top =
     seg.rowIndex * CELL_HEIGHT_PX +
@@ -102,7 +142,55 @@ function segmentStyle(seg) {
   }
 }
 
-// 根據滑鼠座標換算出對應的格子日期
+function overflowBadgeStyle(dayIdx) {
+  const row = Math.floor(dayIdx / 7)
+  const col = dayIdx % 7
+  return {
+    position: 'absolute',
+    // 距列頂底部留 22px，確保不超出格子下緣（格子視覺底 = row*112+108，22px 高度從 86px 開始）
+    top: `${row * CELL_HEIGHT_PX + CELL_HEIGHT_PX - 22}px`,
+    left: `calc(${(col / 7) * 100}% + 4px)`,
+    width: `calc(${100 / 7}% - 8px)`,
+  }
+}
+
+// Popover 狀態
+const popover = ref(null)
+
+function openPopover(e, dayIdx) {
+  const day = calendarDays.value[dayIdx]
+
+  // 再次點擊同一格子時切換關閉
+  if (popover.value?.dateKey === day.dateKey) {
+    closePopover()
+    return
+  }
+
+  const eventIds = allEventsByDate.value.get(day.dateKey) ?? new Set()
+  const rect = gridContainerRef.value.getBoundingClientRect()
+  popover.value = {
+    dateKey: day.dateKey,
+    dateLabel: day.date.format('YYYY年M月D日'),
+    events: props.events.filter((ev) => eventIds.has(ev.id)),
+    x: rect.left + ((dayIdx % 7) + 0.5) * (rect.width / 7),
+    y: rect.top + Math.floor(dayIdx / 7) * CELL_HEIGHT_PX,
+  }
+}
+
+function closePopover() {
+  popover.value = null
+}
+
+// 點擊 Popover 外部時關閉（@pointerdown.stop 在觸發按鈕上已阻止冒泡，避免與切換邏輯衝突）
+onClickOutside(popoverRef, closePopover)
+// Escape 鍵關閉 Popover
+useEventListener(document, 'keydown', (e) => {
+  if (e.key === 'Escape') closePopover()
+})
+
+// 拖曳相關
+const dragOverKey = ref(null)
+
 function calcDateFromPointer(e) {
   const rect = gridContainerRef.value.getBoundingClientRect()
   const col = Math.max(0, Math.min(6, Math.floor((e.clientX - rect.left) / (rect.width / 7))))
@@ -110,14 +198,19 @@ function calcDateFromPointer(e) {
   return gridStart.value.add(row * 7 + col, 'day')
 }
 
-const dragOverKey = ref(null)
+function startDrag(e, eventId, sourceDateStr) {
+  e.dataTransfer.setData('text/plain', JSON.stringify({ id: eventId, sourceDate: sourceDateStr }))
+}
 
 function onBarDragStart(e, seg) {
-  const sourceDate = calcDateFromPointer(e)
-  e.dataTransfer.setData(
-    'text/plain',
-    JSON.stringify({ id: seg.eventId, sourceDate: sourceDate.format('YYYY-MM-DD') }),
-  )
+  startDrag(e, seg.eventId, calcDateFromPointer(e).format('YYYY-MM-DD'))
+}
+
+function onPopoverBarDragStart(e, event) {
+  // sourceDate 設為開啟 Popover 的那一天
+  // 不在 dragstart 立即關閉 Popover，避免 DOM 節點被移除而中斷瀏覽器拖曳初始化
+  // 改由 @dragend 在拖曳完整結束後關閉（無論成功或取消）
+  startDrag(e, event.id, popover.value.dateKey)
 }
 
 function onBarDragOver(e) {
@@ -192,10 +285,11 @@ function onBarDrop(e) {
       </span>
     </div>
 
-    <!-- 事件層：橫跨長條，以絕對定位覆蓋於背景層之上 -->
+    <!-- 事件層：可見橫跨長條 + 溢出指示器，以絕對定位覆蓋於背景層之上 -->
     <div class="pointer-events-none absolute inset-0">
+      <!-- 可見事件長條（verticalSlot < MAX_VISIBLE_SLOTS） -->
       <div
-        v-for="seg in eventSegments"
+        v-for="seg in visibleSegments"
         :key="`${seg.eventId}-${seg.rowIndex}`"
         class="pointer-events-auto absolute cursor-grab truncate rounded bg-emerald-700 px-1 text-xs leading-5 text-white active:cursor-grabbing"
         :style="segmentStyle(seg)"
@@ -206,6 +300,52 @@ function onBarDrop(e) {
       >
         {{ seg.title }}
       </div>
+
+      <!-- 溢出指示器：顯示被隱藏的事件數量，z-10 確保蓋在事件長條之上 -->
+      <div
+        v-for="item in overflowCells"
+        :key="`overflow-${item.dateKey}`"
+        class="pointer-events-auto absolute z-10 flex justify-end pr-1"
+        :style="overflowBadgeStyle(item.dayIdx)"
+      >
+        <button
+          class="rounded px-1 text-xs text-slate-400 hover:bg-slate-700 hover:text-slate-200"
+          @pointerdown.stop
+          @click="openPopover($event, item.dayIdx)"
+        >
+          +{{ item.count }} 項
+        </button>
+      </div>
     </div>
   </div>
+
+  <!-- Popover：Teleport 至 body 避免被 overflow-hidden 裁切，層級最高 -->
+  <Teleport to="body">
+    <div
+      v-if="popover"
+      ref="popoverRef"
+      class="fixed z-50 w-52 rounded-xl border border-slate-600 bg-slate-800 p-3 shadow-xl"
+      :style="{
+        left: `${popover.x}px`,
+        top: `${popover.y}px`,
+        transform: 'translate(-50%, -100%) translateY(-8px)',
+      }"
+    >
+      <div class="mb-2 border-b border-slate-600 pb-2 text-xs font-semibold text-slate-300">
+        {{ popover.dateLabel }}
+      </div>
+      <div class="flex flex-col gap-1">
+        <div
+          v-for="event in popover.events"
+          :key="event.id"
+          draggable="true"
+          class="cursor-grab truncate rounded bg-emerald-700 px-2 py-0.5 text-xs text-white active:cursor-grabbing"
+          @dragstart="onPopoverBarDragStart($event, event)"
+          @dragend="closePopover"
+        >
+          {{ event.title }}
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>

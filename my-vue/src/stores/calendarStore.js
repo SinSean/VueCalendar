@@ -11,6 +11,10 @@ export const useCalendarStore = defineStore('calendar', () => {
     { id: 5, title: '下月企劃會議', start: dayjs().add(1, 'month').format('YYYY-MM-DD'), end: dayjs().add(1, 'month').add(2, 'day').format('YYYY-MM-DD') },
     { id: 6, title: '上月結算', start: dayjs().subtract(1, 'month').format('YYYY-MM-DD'), end: dayjs().subtract(1, 'month').format('YYYY-MM-DD') },
     { id: 7, title: '我的新事件', start: '2026-07-15', end: '2026-07-17' },
+    { id: 8, title: '測試事件', start: '2026-07-15', end: '2026-07-31' },
+    { id: 9, title: '測AAA', start: '2026-07-15', end: '2026-07-17' },
+    { id: 10, title: '測BBB', start: '2026-07-15', end: '2026-07-17' },
+    { id: 11, title: '測CCC', start: '2026-07-15', end: '2026-07-17' },
   ])
 
   const errorMessage = ref(null)
