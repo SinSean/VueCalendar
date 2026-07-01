@@ -2,19 +2,13 @@
 import { ref } from 'vue'
 import dayjs from 'dayjs'
 import CalendarGrid from '@/components/CalendarGrid.vue'
+import { useCalendarStore } from '@/stores/calendarStore'
+
+const store = useCalendarStore()
 
 const calendarRef = ref(null)
 const displayedMonth = ref(dayjs())
 const jumpInput = ref(dayjs().format('YYYY-MM'))
-
-const sampleEvents = ref([
-  { id: 1, title: '團隊週會', date: dayjs().format('YYYY-MM-DD') },
-  { id: 2, title: '產品發布', date: dayjs().add(3, 'day').format('YYYY-MM-DD') },
-  { id: 3, title: '客戶會議', date: dayjs().add(3, 'day').format('YYYY-MM-DD') },
-  { id: 4, title: '健身房', date: dayjs().subtract(2, 'day').format('YYYY-MM-DD') },
-  { id: 5, title: '下月企劃會議', date: dayjs().add(1, 'month').format('YYYY-MM-DD') },
-  { id: 6, title: '上月結算', date: dayjs().subtract(1, 'month').format('YYYY-MM-DD') },
-])
 
 function handleActiveMonthChange(date) {
   displayedMonth.value = date
@@ -71,12 +65,42 @@ function jumpToSelectedMonth() {
       </div>
     </div>
 
+    <Transition name="toast">
+      <div
+        v-if="store.errorMessage"
+        class="absolute bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-lg border border-red-500/40 bg-red-900/80 px-4 py-3 text-sm text-red-200 shadow-lg backdrop-blur"
+      >
+        <span>{{ store.errorMessage }}</span>
+        <button
+          class="shrink-0 text-red-400 hover:text-red-200"
+          @click="store.clearError"
+        >
+          ✕
+        </button>
+      </div>
+    </Transition>
+
     <CalendarGrid
       ref="calendarRef"
       class="flex-1 overflow-hidden"
-      :events="sampleEvents"
+      :events="store.events"
       :initial-date="displayedMonth"
       @active-month-change="handleActiveMonthChange"
     />
   </main>
 </template>
+
+<style scoped>
+.toast-enter-active,
+.toast-leave-active {
+  transition:
+    opacity 0.25s,
+    transform 0.25s;
+}
+
+.toast-enter-from,
+.toast-leave-to {
+  opacity: 0;
+  transform: translateX(-50%) translateY(0.5rem);
+}
+</style>

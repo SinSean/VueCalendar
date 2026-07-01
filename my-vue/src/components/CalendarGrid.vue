@@ -1,5 +1,5 @@
 <script setup>
-import { ref, nextTick, onMounted } from 'vue'
+import { ref, nextTick, onMounted, onUnmounted } from 'vue'
 import dayjs from 'dayjs'
 import { useIntersectionObserver } from '@vueuse/core'
 import CalendarMonthBlock from './CalendarMonthBlock.vue'
@@ -43,11 +43,6 @@ function setBlockRef(key, component) {
 function getBlockEl(key) {
   return blockRefs.get(key)?.blockEl
 }
-
-onMounted(async () => {
-  await nextTick()
-  getBlockEl(activeMonthKey.value)?.scrollIntoView({ behavior: 'auto', block: 'start' })
-})
 
 useIntersectionObserver(
   bottomSentinel,
@@ -129,6 +124,64 @@ async function jumpToDate(target) {
   getBlockEl(activeMonthKey.value)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+// 拖曳時的邊緣自動捲動
+const SCROLL_THRESHOLD_PX = 100
+const SCROLL_SPEED_PX = 8
+let autoScrollDirection = null
+let autoScrollRAF = null
+
+function runAutoScroll() {
+  const container = scrollContainer.value
+  if (!container || !autoScrollDirection) {
+    autoScrollRAF = null
+    return
+  }
+  if (autoScrollDirection === 'up') container.scrollTop -= SCROLL_SPEED_PX
+  else container.scrollTop += SCROLL_SPEED_PX
+  autoScrollRAF = requestAnimationFrame(runAutoScroll)
+}
+
+function onScrollContainerDragOver(e) {
+  const container = scrollContainer.value
+  if (!container) return
+  const rect = container.getBoundingClientRect()
+  const distTop = e.clientY - rect.top
+  const distBottom = rect.bottom - e.clientY
+
+  if (distTop < SCROLL_THRESHOLD_PX && distTop >= 0) autoScrollDirection = 'up'
+  else if (distBottom < SCROLL_THRESHOLD_PX && distBottom >= 0) autoScrollDirection = 'down'
+  else autoScrollDirection = null
+
+  if (!autoScrollRAF && autoScrollDirection) {
+    autoScrollRAF = requestAnimationFrame(runAutoScroll)
+  }
+}
+
+function onScrollContainerDragLeave(e) {
+  if (!scrollContainer.value?.contains(e.relatedTarget)) {
+    stopAutoScroll()
+  }
+}
+
+function stopAutoScroll() {
+  autoScrollDirection = null
+  if (autoScrollRAF) {
+    cancelAnimationFrame(autoScrollRAF)
+    autoScrollRAF = null
+  }
+}
+
+onMounted(async () => {
+  await nextTick()
+  getBlockEl(activeMonthKey.value)?.scrollIntoView({ behavior: 'auto', block: 'start' })
+  document.addEventListener('dragend', stopAutoScroll)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('dragend', stopAutoScroll)
+  stopAutoScroll()
+})
+
 defineExpose({ jumpToDate })
 </script>
 
@@ -138,7 +191,13 @@ defineExpose({ jumpToDate })
       <div v-for="label in weekdayLabels" :key="label" class="py-2">{{ label }}</div>
     </div>
 
-    <div ref="scrollContainer" class="flex-1 overflow-y-auto" @scroll="onScroll">
+    <div
+      ref="scrollContainer"
+      class="flex-1 overflow-y-auto"
+      @scroll="onScroll"
+      @dragover="onScrollContainerDragOver"
+      @dragleave="onScrollContainerDragLeave"
+    >
       <div ref="topSentinel" class="h-px"></div>
 
       <CalendarMonthBlock
